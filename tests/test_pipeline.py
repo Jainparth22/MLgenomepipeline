@@ -7,20 +7,24 @@ import unittest
 import numpy as np
 import pandas as pd
 from src.preprocessor import DataPreprocessor
-from src.assembler import GenomeAssembler, AssemblyQualityAssessor
-from src.variant_caller import VariantCaller, VariantAnnotator
+from src.assembler import AssemblyQualityAssessor
+from src.variant_caller import example_annotated_variants
 from src.dataset import create_sample_dataset
-from src.predictor import PathogenicityPredictor
+from src.predictor import PathogenicityPredictor, baselines
 
 
 class TestGenomePipeline(unittest.TestCase):
 
     def test_data_preprocessor(self):
-        preprocessor = DataPreprocessor(min_quality_score=20, min_length=4)
-        df = preprocessor.preprocess("test.fastq", raw_sequences=['ATCG', 'GC', 'AAAAAA'])
-        self.assertIsInstance(df, pd.DataFrame)
-        self.assertGreater(len(df), 0)
-        self.assertTrue(all(len(s) >= 4 for s in df['sequence']))
+        df = DataPreprocessor(min_quality_score=20, min_length=4).preprocess(
+            ['ATCG', 'GC', 'AAAAAA', 'TTTTT'], [30, 30, 30, 5])
+        self.assertEqual(list(df['sequence']), ['ATCG', 'AAAAAA'])
+
+    def test_preprocessor_needs_a_quality_per_read(self):
+        with self.assertRaises(ValueError):
+            DataPreprocessor().preprocess(['ATCG'])
+        with self.assertRaises(ValueError):
+            DataPreprocessor().preprocess(['ATCG', 'GGGG'], [30])
 
     def test_n50_l50_calculation(self):
         # Deterministic contig lengths: [50, 30, 20] -> Total = 100, Half = 50.
@@ -44,6 +48,9 @@ class TestGenomePipeline(unittest.TestCase):
         gc_full = AssemblyQualityAssessor.calculate_gc_content(['GGCC'])
         self.assertEqual(gc_full, 1.00)
 
+    def test_example_variant_table(self):
+        self.assertEqual(list(example_annotated_variants().columns), ['CHROM', 'POS', 'REF', 'ALT', 'ANNOTATION'])
+
     def test_dataset_generation(self):
         n_samples = 500
         df = create_sample_dataset(n_samples=n_samples, random_seed=42)
@@ -53,23 +60,46 @@ class TestGenomePipeline(unittest.TestCase):
             self.assertIn(col, df.columns)
         self.assertTrue(set(df['is_pathogenic'].unique()).issubset({0, 1}))
 
-    def test_pathogenicity_predictor_flow(self):
-        df = create_sample_dataset(n_samples=300, random_seed=42)
+    def test_splits_are_disjoint_and_scaled_on_training_rows_only(self):
+        df = create_sample_dataset(n_samples=1000, random_seed=42)
+        split = PathogenicityPredictor().prepare_data(df)
+
+        self.assertEqual((len(split.y_train), len(split.y_val), len(split.y_test)), (640, 160, 200))
+        rows = [tuple(r) for part in (split.X_train, split.X_val, split.X_test) for r in part]
+        self.assertEqual(len(set(rows)), 1000)
+        np.testing.assert_allclose(split.X_train.mean(axis=0), 0, atol=1e-9)
+        self.assertFalse(np.allclose(split.X_test.mean(axis=0), 0, atol=1e-9))
+
+    def test_predictions_are_scaled_exactly_once(self):
+        df = create_sample_dataset(n_samples=600, random_seed=42)
         predictor = PathogenicityPredictor()
-        X_train, X_train_cnn, X_test, X_test_cnn, y_train, y_test = predictor.prepare_data(df)
+        split = predictor.prepare_data(df)
+        predictor.build_model(split.X_train.shape[1])
+        predictor.train_model(split, epochs=2)
 
-        predictor.build_model(X_train.shape[1])
-        predictor.train_model(X_train, X_train_cnn, y_train, X_test, X_test_cnn, y_test, epochs=2)
+        # Raw rows through predict() must score the same as their scaled form.
+        raw = pd.DataFrame(predictor.scaler.inverse_transform(split.X_test), columns=predictor.FEATURES)
+        np.testing.assert_allclose(predictor.predict(raw), predictor.predict_scaled(split.X_test), atol=1e-5)
 
-        loss, acc = predictor.evaluate(X_test, X_test_cnn, y_test)
-        self.assertGreaterEqual(acc, 0.0)
-        self.assertLessEqual(acc, 1.0)
+        metrics = predictor.evaluate(split)
+        self.assertTrue(all(0 <= metrics[k] <= 1 for k in ('accuracy', 'roc_auc', 'recall', 'precision')))
 
-        preds = predictor.predict(df[predictor.FEATURES])
-        self.assertEqual(len(preds), len(df))
-        self.assertTrue(np.all(preds >= 0.0))
-        self.assertTrue(np.all(preds <= 1.0))
+    def test_history_is_only_what_was_trained(self):
+        predictor = PathogenicityPredictor()
+        split = predictor.prepare_data(create_sample_dataset(n_samples=600, random_seed=42))
+        predictor.build_model(split.X_train.shape[1])
+        predictor.train_model(split, epochs=2)
+        if predictor.use_tf:
+            self.assertEqual(len(predictor.history['loss']), 2)
+        else:
+            self.assertIsNone(predictor.history)
 
+    def test_always_benign_baseline_finds_nothing(self):
+        split = PathogenicityPredictor().prepare_data(create_sample_dataset(n_samples=1000))
+        majority = baselines(split)['Always benign']
+        self.assertEqual(majority['recall'], 0)
+        self.assertAlmostEqual(majority['accuracy'], 1 - split.y_test.mean())
+        self.assertAlmostEqual(majority['roc_auc'], 0.5)
 
 if __name__ == '__main__':
     unittest.main()

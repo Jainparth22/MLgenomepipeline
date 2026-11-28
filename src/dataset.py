@@ -1,16 +1,17 @@
 """
-Genomic Dataset Generator & Synthesizer.
-Produces realistic population-scale variant datasets with clinical and functional scores.
+Synthetic variant data.
+
+Every row is random. The labels come from the formula below, so a model trained
+on it learns that formula, not biology.
 """
 
-from typing import Tuple
 import numpy as np
 import pandas as pd
 
 
 def create_sample_dataset(n_samples: int = 10000, random_seed: int = 42) -> pd.DataFrame:
     """
-    Generates a synthetic population-scale genomic variant dataset with realistic feature distributions:
+    Generates random variant rows with these columns:
     - AF: Allele Frequency (Beta distribution)
     - DP: Read Depth (Negative Binomial distribution)
     - QUAL: Phred Quality (Gamma distribution)
@@ -24,7 +25,7 @@ def create_sample_dataset(n_samples: int = 10000, random_seed: int = 42) -> pd.D
         random_seed: Random seed for reproducibility.
 
     Returns:
-        pd.DataFrame containing annotated genomic variants.
+        pd.DataFrame of synthetic variants.
     """
     np.random.seed(random_seed)
 

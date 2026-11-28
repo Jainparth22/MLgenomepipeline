@@ -1,35 +1,27 @@
 """
-Genome Assembly & Assembly Quality Assessment Module.
-Constructs contigs and computes N50, L50, GC content, and contiguity statistics.
+Assembly quality metrics, plus a placeholder assembler.
+
+N50, L50 and GC content are real calculations. `GenomeAssembler` is NOT an
+assembler: it returns fixed example contigs whatever reads it is given.
 """
 
 from typing import List, Dict, Any
 import pandas as pd
-import numpy as np
 
 
 class GenomeAssembler:
-    """Assembles sequence reads into contigs."""
+    """Placeholder: returns fixed example contigs so the metrics have input."""
+
+    EXAMPLE_CONTIGS = (
+        'ATCGGCTATGCAATCGGCTATGCA',
+        'GCTATGCAATCGGCTATGCAATCG',
+        'TGCAATCGGCTATGCA',
+    )
 
     def assemble(self, processed_data: pd.DataFrame) -> List[str]:
-        """
-        Simulates de novo contig assembly from preprocessed sequence reads.
-
-        Args:
-            processed_data: DataFrame with validated sequence reads.
-
-        Returns:
-            List of assembled contig strings.
-        """
-        print(f"[*] Assembling genome from {len(processed_data)} preprocessed sequences...")
-        contigs = [
-            'ATCGGCTATGCAATCGGCTATGCA',
-            'GCTATGCAATCGGCTATGCAATCG',
-            'TGCAATCGGCTATGCA'
-        ]
-        longest = max(contigs, key=len)
-        print(f"[+] Successfully assembled {len(contigs)} contigs. Longest contig: {len(longest)} bp")
-        return contigs
+        print(f"[SIMULATED] No assembly is performed on the {len(processed_data)} reads; "
+              "returning fixed example contigs.")
+        return list(self.EXAMPLE_CONTIGS)
 
 
 class AssemblyQualityAssessor:
@@ -82,7 +74,8 @@ class AssemblyQualityAssessor:
 
         report = pd.DataFrame({
             'Metric': ['Contig Count', 'Total Length (bp)', 'Longest Contig (bp)', 'N50 (bp)', 'L50 (contigs)', 'GC Content'],
-            'Value': [len(contigs), metrics['total_length'], max(lengths), metrics['N50'], metrics['L50'], gc_content]
+            'Value': pd.Series([len(contigs), metrics['total_length'], max(lengths, default=0),
+                                metrics['N50'], metrics['L50'], gc_content], dtype=object)
         })
         print("\n[+] Assembly Quality Report:")
         print(report.to_string(index=False))

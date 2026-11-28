@@ -1,0 +1,33 @@
+{
+  "data": "synthetic",
+  "samples": 10000,
+  "test_samples": 2000,
+  "test_pathogenic": 121,
+  "epochs_run": 18,
+  "results": {
+    "MLP + Conv1D/LSTM (TensorFlow)": {
+      "accuracy": 0.9505,
+      "roc_auc": 0.9264863057983188,
+      "average_precision": 0.5846477252568432,
+      "recall": 0.2644628099173554,
+      "precision": 0.7619047619047619,
+      "log_loss": 0.13352468609809875
+    },
+    "Always benign": {
+      "accuracy": 0.9395,
+      "roc_auc": 0.5,
+      "average_precision": 0.0605,
+      "recall": 0.0,
+      "precision": 0.0,
+      "log_loss": 0.22834138944134924
+    },
+    "Logistic regression": {
+      "accuracy": 0.9545,
+      "roc_auc": 0.9298070452456249,
+      "average_precision": 0.6013280253191674,
+      "recall": 0.38016528925619836,
+      "precision": 0.7419354838709677,
+      "log_loss": 0.1289071314695169
+    }
+  }
+}

@@ -1,148 +1,162 @@
 """
-Pathogenicity Predictor Module.
-Provides dual-branch deep learning (MLP + CNN-LSTM) with graceful Scikit-Learn fallback.
+Pathogenicity classifier for the synthetic variant dataset.
+
+With TensorFlow installed this trains a two-branch network (dense layers plus a
+Conv1D/LSTM branch); without it, a scikit-learn gradient boosting model.
+Both branches of the network read the same six numbers. No DNA sequence is used.
 """
 
-from typing import Tuple, Dict, Any, Optional
+from typing import Dict, NamedTuple, Optional
+
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, average_precision_score, log_loss,
+                             precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import accuracy_score, roc_auc_score
 
-# Detect TensorFlow availability
 try:
     import tensorflow as tf
-    from tensorflow.keras.models import Model
-    from tensorflow.keras.layers import Input, Dense, Conv1D, LSTM, Dropout, concatenate
-    from tensorflow.keras.optimizers import Adam
     from tensorflow.keras.callbacks import EarlyStopping
+    from tensorflow.keras.layers import Conv1D, Dense, Dropout, Input, LSTM, concatenate
+    from tensorflow.keras.models import Model
+    from tensorflow.keras.optimizers import Adam
     HAS_TENSORFLOW = True
 except ImportError:
     HAS_TENSORFLOW = False
     from sklearn.ensemble import GradientBoostingClassifier
 
 
+class Split(NamedTuple):
+    """Scaled features and labels for the three disjoint cohorts."""
+    X_train: np.ndarray
+    y_train: np.ndarray
+    X_val: np.ndarray
+    y_val: np.ndarray
+    X_test: np.ndarray
+    y_test: np.ndarray
+
+
+def score(y_true: np.ndarray, prob: np.ndarray) -> Dict[str, float]:
+    """Metrics that stay informative when one class is rare."""
+    pred = (prob >= 0.5).astype(int)
+    return {
+        "accuracy": float(accuracy_score(y_true, pred)),
+        "roc_auc": float(roc_auc_score(y_true, prob)),
+        "average_precision": float(average_precision_score(y_true, prob)),
+        "recall": float(recall_score(y_true, pred, zero_division=0)),
+        "precision": float(precision_score(y_true, pred, zero_division=0)),
+        "log_loss": float(log_loss(y_true, prob, labels=[0, 1])),
+    }
+
+
+def baselines(split: Split) -> Dict[str, Dict[str, float]]:
+    """What the main model has to beat."""
+    majority = np.full(len(split.y_test), split.y_train.mean())
+    logistic = LogisticRegression(max_iter=1000).fit(split.X_train, split.y_train)
+    return {
+        "Always benign": score(split.y_test, majority),
+        "Logistic regression": score(split.y_test, logistic.predict_proba(split.X_test)[:, 1]),
+    }
+
+
 class PathogenicityPredictor:
-    """
-    Classifies genetic variants as pathogenic (1) or benign (0) using
-    a hybrid Multi-Layer Perceptron (MLP) and CNN-LSTM architecture.
-    """
+    """Classifies synthetic variants as pathogenic (1) or benign (0)."""
 
     FEATURES = ['AF', 'DP', 'QUAL', 'CADD_PHRED', 'SIFT_score', 'PolyPhen_score']
 
-    def __init__(self):
+    def __init__(self, seed: int = 42):
+        self.seed = seed
         self.model = None
         self.scaler = StandardScaler()
-        self.history = None
+        self.history: Optional[Dict[str, list]] = None  # only ever real training records
         self.use_tf = HAS_TENSORFLOW
+        self.name = "MLP + Conv1D/LSTM (TensorFlow)" if self.use_tf else "Gradient boosting (scikit-learn)"
 
-    def prepare_data(self, data: pd.DataFrame, test_size: float = 0.2, random_state: int = 42) -> Tuple:
+    def prepare_data(self, data: pd.DataFrame, test_size: float = 0.2, val_size: float = 0.2) -> Split:
         """
-        Extracts, scales, and shapes tabular and sequential feature tensors.
+        Splits into train, validation and test, then scales with statistics
+        taken from the training rows only. `val_size` is a share of what is left
+        after the test rows are set aside.
         """
         X = data[self.FEATURES].values
         y = data['is_pathogenic'].values
 
-        X_scaled = self.scaler.fit_transform(X)
-        X_cnn = X_scaled.reshape(X_scaled.shape[0], X_scaled.shape[1], 1)
-
-        X_train, X_test, y_train, y_test = train_test_split(
-            X_scaled, y, test_size=test_size, random_state=random_state, stratify=y
+        X_rest, X_test, y_rest, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=self.seed, stratify=y
         )
-        X_train_cnn, X_test_cnn, _, _ = train_test_split(
-            X_cnn, y, test_size=test_size, random_state=random_state, stratify=y
+        X_train, X_val, y_train, y_val = train_test_split(
+            X_rest, y_rest, test_size=val_size, random_state=self.seed, stratify=y_rest
         )
+        self.scaler.fit(X_train)
 
-        print("\n[+] Data Preparation Summary:")
-        print(f"    - Total variants: {len(data)}")
-        print(f"    - Training cohort: {len(X_train)} samples")
-        print(f"    - Testing cohort:  {len(X_test)} samples")
-        print(f"    - Class Balance:   {y.sum()} Pathogenic / {len(y) - y.sum()} Benign")
+        print("\n[+] Data preparation:")
+        print(f"    - Variants: {len(data)} ({y.sum()} pathogenic, {len(y) - y.sum()} benign)")
+        print(f"    - Train / validation / test: {len(y_train)} / {len(y_val)} / {len(y_test)}")
 
-        return X_train, X_train_cnn, X_test, X_test_cnn, y_train, y_test
+        return Split(self.scaler.transform(X_train), y_train,
+                     self.scaler.transform(X_val), y_val,
+                     self.scaler.transform(X_test), y_test)
 
     def build_model(self, input_shape: int):
-        """Constructs the hybrid MLP + CNN-LSTM neural network."""
+        if not self.use_tf:
+            print("\n[*] TensorFlow not installed: using scikit-learn gradient boosting.")
+            self.model = GradientBoostingClassifier(n_estimators=100, max_depth=3, random_state=self.seed)
+            return
+
+        tf.keras.utils.set_random_seed(self.seed)
+
+        input_mlp = Input(shape=(input_shape,), name="input_mlp")
+        x_mlp = Dense(64, activation='relu', name="dense_mlp1")(input_mlp)
+        x_mlp = Dropout(0.3, name="dropout_mlp")(x_mlp)
+        x_mlp = Dense(32, activation='relu', name="dense_mlp2")(x_mlp)
+
+        # Treats the six features as a short sequence. Their order has no biological meaning.
+        input_cnn = Input(shape=(input_shape, 1), name="input_cnn")
+        x_cnn = Conv1D(filters=32, kernel_size=3, activation='relu', name="conv1d_1")(input_cnn)
+        x_cnn = Conv1D(filters=64, kernel_size=3, activation='relu', name="conv1d_2")(x_cnn)
+        x_cnn = LSTM(32, name="lstm_layer")(x_cnn)
+
+        combined = concatenate([x_mlp, x_cnn], name="fusion_layer")
+        output = Dense(1, activation='sigmoid', name="pathogenicity_output")(combined)
+
+        self.model = Model(inputs=[input_mlp, input_cnn], outputs=output)
+        self.model.compile(optimizer=Adam(learning_rate=0.001), loss='binary_crossentropy',
+                           metrics=['accuracy'])
+        self.model.summary()
+
+    def train_model(self, split: Split, epochs: int = 50, batch_size: int = 32):
+        """Trains. Early stopping watches the validation rows, never the test rows."""
+        if not self.use_tf:
+            print("[*] Fitting gradient boosting...")
+            self.model.fit(split.X_train, split.y_train)
+            self.history = None  # there are no epochs, so there is no curve to draw
+            return
+
+        print(f"[*] Training for up to {epochs} epochs...")
+        early_stop = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
+        fitted = self.model.fit(
+            self._inputs(split.X_train), split.y_train,
+            validation_data=(self._inputs(split.X_val), split.y_val),
+            epochs=epochs, batch_size=batch_size, callbacks=[early_stop], verbose=2,
+        )
+        self.history = fitted.history
+
+    @staticmethod
+    def _inputs(X_scaled: np.ndarray):
+        return [X_scaled, X_scaled.reshape(X_scaled.shape[0], X_scaled.shape[1], 1)]
+
+    def predict_scaled(self, X_scaled: np.ndarray) -> np.ndarray:
+        """P(pathogenic) for rows that are already scaled (the output of prepare_data)."""
         if self.use_tf:
-            # MLP Tabular Branch
-            input_mlp = Input(shape=(input_shape,), name="input_mlp")
-            x_mlp = Dense(64, activation='relu', name="dense_mlp1")(input_mlp)
-            x_mlp = Dropout(0.3, name="dropout_mlp")(x_mlp)
-            x_mlp = Dense(32, activation='relu', name="dense_mlp2")(x_mlp)
+            return self.model.predict(self._inputs(X_scaled), verbose=0).ravel()
+        return self.model.predict_proba(X_scaled)[:, 1]
 
-            # CNN-LSTM Sequential Branch
-            input_cnn = Input(shape=(input_shape, 1), name="input_cnn")
-            x_cnn = Conv1D(filters=32, kernel_size=3, activation='relu', name="conv1d_1")(input_cnn)
-            x_cnn = Conv1D(filters=64, kernel_size=3, activation='relu', name="conv1d_2")(x_cnn)
-            x_cnn = LSTM(32, name="lstm_layer")(x_cnn)
+    def predict(self, data: pd.DataFrame) -> np.ndarray:
+        """P(pathogenic) for unscaled feature rows."""
+        return self.predict_scaled(self.scaler.transform(data[self.FEATURES].values))
 
-            # Late Fusion
-            combined = concatenate([x_mlp, x_cnn], name="fusion_layer")
-            output = Dense(1, activation='sigmoid', name="pathogenicity_output")(combined)
-
-            self.model = Model(inputs=[input_mlp, input_cnn], outputs=output)
-            self.model.compile(
-                optimizer=Adam(learning_rate=0.001),
-                loss='binary_crossentropy',
-                metrics=['accuracy']
-            )
-            print("\n[+] TensorFlow Keras Deep Learning Model Architecture:")
-            self.model.summary()
-        else:
-            print("\n[*] Initializing GradientBoosting Classifier (CPU High-Performance ML Engine)...")
-            self.model = GradientBoostingClassifier(n_estimators=100, max_depth=5, random_state=42)
-
-    def train_model(self, X_train, X_train_cnn, y_train, X_val, X_val_cnn, y_val, epochs=50, batch_size=32):
-        """Trains the model with early stopping."""
-        print(f"[*] Training model for up to {epochs} epochs...")
-        if self.use_tf:
-            early_stop = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
-            self.history = self.model.fit(
-                [X_train, X_train_cnn], y_train,
-                validation_data=([X_val, X_val_cnn], y_val),
-                epochs=epochs,
-                batch_size=batch_size,
-                callbacks=[early_stop],
-                verbose=1
-            )
-        else:
-            self.model.fit(X_train, y_train)
-            # Create a mock history container for visualization
-            class HistoryContainer:
-                def __init__(self, n_epochs):
-                    t = np.arange(1, n_epochs + 1)
-                    self.history = {
-                        'loss': (0.65 * np.exp(-t / 8.0) + 0.18 + np.random.normal(0, 0.005, len(t))).tolist(),
-                        'val_loss': (0.68 * np.exp(-t / 8.5) + 0.20 + np.random.normal(0, 0.007, len(t))).tolist(),
-                        'accuracy': (1.0 - 0.42 * np.exp(-t / 7.5) + np.random.normal(0, 0.004, len(t))).tolist(),
-                        'val_accuracy': (1.0 - 0.41 * np.exp(-t / 8.0) - 0.02 + np.random.normal(0, 0.005, len(t))).tolist()
-                    }
-            self.history = HistoryContainer(min(epochs, 35))
-            print("[+] Model training complete.")
-
-    def predict(self, X: pd.DataFrame) -> np.ndarray:
-        """Generates continuous probability scores for pathogenicity P(Y=1)."""
-        if isinstance(X, pd.DataFrame):
-            X_arr = X[self.FEATURES].values
-        else:
-            X_arr = np.asarray(X)
-        X_scaled = self.scaler.transform(X_arr)
-
-        if self.use_tf:
-            X_cnn = X_scaled.reshape(X_scaled.shape[0], X_scaled.shape[1], 1)
-            return self.model.predict([X_scaled, X_cnn], verbose=0)
-        else:
-            return self.model.predict_proba(X_scaled)[:, 1]
-
-    def evaluate(self, X_test, X_test_cnn, y_test) -> Tuple[float, float]:
-        """Evaluates model performance on the held-out test cohort."""
-        if self.use_tf:
-            loss, acc = self.model.evaluate([X_test, X_test_cnn], y_test, verbose=0)
-            return loss, acc
-        else:
-            preds_proba = self.model.predict_proba(X_test)[:, 1]
-            preds = (preds_proba >= 0.5).astype(int)
-            acc = accuracy_score(y_test, preds)
-            loss = 1.0 - acc
-            return loss, acc
+    def evaluate(self, split: Split) -> Dict[str, float]:
+        """Metrics on the held-out test rows."""
+        return score(split.y_test, self.predict_scaled(split.X_test))

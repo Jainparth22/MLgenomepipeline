@@ -1,108 +1,90 @@
 """
-Genome Analysis Pipeline & Pathogenic Variant Identification
-Command-line Interface & Main Orchestrator.
+Command-line entry point.
+
+Part 1 walks through placeholder genomics stages. Part 2 trains and evaluates a
+classifier on synthetic data. The two parts are not connected.
+Not for clinical or research use.
 """
 
-import sys
 import argparse
+import json
+import os
+import sys
 
-# Ensure cross-platform safe encoding on Windows consoles
 if hasattr(sys.stdout, 'reconfigure'):
-    try:
-        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    except Exception:
-        pass
-
-from src.preprocessor import DataPreprocessor
-from src.assembler import GenomeAssembler, AssemblyQualityAssessor
-from src.variant_caller import VariantCaller, VariantAnnotator
-from src.dataset import create_sample_dataset
-from src.predictor import PathogenicityPredictor
-from src.visualizer import Visualizer
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="End-to-End Genome Assembly Analysis & Pathogenic Variant Identification Pipeline"
-    )
-    parser.add_argument("--samples", type=int, default=10000, help="Number of synthetic genomic variants to generate (default: 10000)")
-    parser.add_argument("--epochs", type=int, default=50, help="Maximum training epochs for the deep learning model (default: 50)")
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size for model training (default: 32)")
-    parser.add_argument("--no-plot", action="store_true", help="Disable interactive plot display (useful in headless/CI environments)")
-    parser.add_argument("--save-assets", action="store_true", default=True, help="Save diagnostic plots to assets/ directory")
-    parser.add_argument("--output-dir", type=str, default="assets", help="Directory to save generated plots")
+        description="Variant pathogenicity classifier on synthetic data (a learning project).")
+    parser.add_argument("--samples", type=int, default=10000, help="synthetic variants to generate (default: 10000)")
+    parser.add_argument("--epochs", type=int, default=50, help="maximum epochs, TensorFlow only (default: 50)")
+    parser.add_argument("--batch-size", type=int, default=32, help="training batch size (default: 32)")
+    parser.add_argument("--no-plot", action="store_true", help="save plots without opening windows")
+    parser.add_argument("--output-dir", default="outputs", help="where plots and metrics.json go (default: outputs)")
     return parser.parse_args()
+
+
+def print_table(results):
+    columns = ["accuracy", "roc_auc", "average_precision", "recall", "precision"]
+    print(f"{'model':34}" + "".join(f"{c:>19}" for c in columns))
+    for name, metrics in results.items():
+        print(f"{name:34}" + "".join(f"{metrics[c]:19.3f}" for c in columns))
 
 
 def main():
     args = parse_args()
+    if args.no_plot:
+        os.environ["MPLBACKEND"] = "Agg"  # must be set before matplotlib is imported
+
+    from src.assembler import AssemblyQualityAssessor, GenomeAssembler
+    from src.dataset import create_sample_dataset
+    from src.predictor import PathogenicityPredictor, baselines
+    from src.preprocessor import DataPreprocessor
+    from src.variant_caller import example_annotated_variants
+    from src.visualizer import Visualizer
 
     print("=" * 80)
-    print("GENOME ANALYSIS & PATHOGENIC VARIANT IDENTIFICATION PIPELINE")
+    print("VARIANT PATHOGENICITY DEMO - synthetic data, not for clinical use")
     print("=" * 80)
 
-    # 1. Dataset Generation
-    print(f"\n[Stage 1/6] Generating population-scale genomic variant cohort ({args.samples:,} samples)...")
+    print("\n--- Part 1: genomics stages (SIMULATED, built-in examples) ---")
+    reads = DataPreprocessor().preprocess()
+    contigs = GenomeAssembler().assemble(reads)
+    AssemblyQualityAssessor().assess(contigs)
+    print("\n[SIMULATED] Example variant table (fixed rows, nothing was called):")
+    print(example_annotated_variants().to_string(index=False))
+
+    print("\n--- Part 2: classifier on synthetic variants ---")
     data = create_sample_dataset(n_samples=args.samples)
-    print(f"[+] Dataset created with {len(data)} variants.")
-    print("    Sample preview:")
-    print(data[['CHROM', 'POS', 'REF', 'ALT', 'CADD_PHRED', 'SIFT_score', 'PolyPhen_score', 'is_pathogenic']].head())
-
-    # 2. Sequence Preprocessing
-    print("\n[Stage 2/6] Sequence Preprocessing & Quality Filtering...")
-    preprocessor = DataPreprocessor(min_quality_score=20, min_length=4)
-    processed_reads = preprocessor.preprocess("sample_reads.fastq")
-
-    # 3. Genome Assembly & Quality Assessment
-    print("\n[Stage 3/6] De Novo Contig Assembly & Contiguity Evaluation...")
-    assembler = GenomeAssembler()
-    contigs = assembler.assemble(processed_reads)
-
-    quality_assessor = AssemblyQualityAssessor()
-    quality_report = quality_assessor.assess(contigs)
-
-    # 4. Variant Calling & Annotation
-    print("\n[Stage 4/6] Variant Calling & Functional Consequence Annotation...")
-    caller = VariantCaller()
-    variants = caller.call_variants(contigs, reference_genome="GRCh38")
-
-    annotator = VariantAnnotator()
-    annotated_variants = annotator.annotate(variants)
-
-    # 5. Machine Learning Pathogenicity Prediction
-    print("\n[Stage 5/6] Training Pathogenicity Deep Learning Model...")
     predictor = PathogenicityPredictor()
-    X_train, X_train_cnn, X_test, X_test_cnn, y_train, y_test = predictor.prepare_data(data)
+    split = predictor.prepare_data(data)
+    predictor.build_model(input_shape=split.X_train.shape[1])
+    predictor.train_model(split, epochs=args.epochs, batch_size=args.batch_size)
 
-    predictor.build_model(input_shape=X_train.shape[1])
-    predictor.train_model(
-        X_train, X_train_cnn, y_train,
-        X_test, X_test_cnn, y_test,
-        epochs=args.epochs,
-        batch_size=args.batch_size
-    )
+    results = {predictor.name: predictor.evaluate(split), **baselines(split)}
+    print(f"\n[+] Test set: {len(split.y_test)} variants, {int(split.y_test.sum())} pathogenic")
+    print_table(results)
 
-    # 6. Evaluation & Predictions
-    print("\n[Stage 6/6] Model Evaluation & Clinical Diagnostics...")
-    test_loss, test_accuracy = predictor.evaluate(X_test, X_test_cnn, y_test)
-    print(f"[+] Test Accuracy: {test_accuracy * 100:.2f}% | Test Loss: {test_loss:.4f}")
+    probabilities = predictor.predict_scaled(split.X_test)
+    visualizer = Visualizer(output_dir=args.output_dir)
+    show = not args.no_plot
+    visualizer.plot_training_history(predictor.history, show=show)
+    visualizer.plot_predictions_distribution(probabilities, y_true=split.y_test, show=show)
+    visualizer.plot_roc_curve(split.y_test, probabilities, show=show)
+    visualizer.plot_confusion_matrix(split.y_test, probabilities, show=show)
 
-    print("\n[*] Generating variant pathogenicity probability distribution...")
-    predictions = predictor.predict(data[predictor.FEATURES])
-
-    # Visualizations
-    visualizer = Visualizer(output_dir=args.output_dir if args.save_assets else None)
-    show_plots = not args.no_plot
-
-    print("[*] Rendering diagnostic visualizations...")
-    visualizer.plot_training_history(predictor.history, show=show_plots, save=args.save_assets)
-    visualizer.plot_predictions_distribution(predictions, y_true=data['is_pathogenic'].values, show=show_plots, save=args.save_assets)
-    visualizer.plot_roc_curve(y_test, predictor.predict(X_test), show=show_plots, save=args.save_assets)
-    visualizer.plot_confusion_matrix(y_test, predictor.predict(X_test), show=show_plots, save=args.save_assets)
-
-    print("\n" + "=" * 80)
-    print("[SUCCESS] Pipeline executed successfully! All reports and diagnostic plots generated.")
-    print("=" * 80)
+    metrics_path = os.path.join(args.output_dir, "metrics.json")
+    with open(metrics_path, "w", encoding="utf-8") as handle:
+        json.dump({
+            "data": "synthetic", "samples": args.samples,
+            "test_samples": len(split.y_test), "test_pathogenic": int(split.y_test.sum()),
+            "epochs_run": len(predictor.history["loss"]) if predictor.history else None,
+            "results": results,
+        }, handle, indent=2)
+        handle.write("\n")
+    print(f"\n[+] Metrics written to {metrics_path}")
 
 
 if __name__ == "__main__":

@@ -1,46 +1,36 @@
 """
-Data Preprocessing Module for Genomic Sequences.
-Handles sequence cleaning, read validation, and quality score calculation.
+Read filtering demo.
+
+Applies length and quality thresholds to reads held in memory. It does NOT parse
+FASTQ files: with no reads given it uses five built-in example reads.
 """
 
 from typing import List, Optional
+
 import pandas as pd
-import numpy as np
+
+EXAMPLE_READS = ['ATCGGCTA', 'GCTATGCA', 'TGCAATCG', 'ATCG', 'GC']
+EXAMPLE_QUALITIES = [34, 28, 38, 18, 12]
 
 
 class DataPreprocessor:
-    """Preprocesses raw high-throughput sequencing reads (e.g. FASTQ format)."""
+    """Filters reads by length and mean quality."""
 
     def __init__(self, min_quality_score: int = 20, min_length: int = 4):
         self.min_quality_score = min_quality_score
         self.min_length = min_length
 
-    def preprocess(self, input_file: str, raw_sequences: Optional[List[str]] = None) -> pd.DataFrame:
-        """
-        Filters and evaluates read quality from raw sequence data.
+    def preprocess(self, sequences: Optional[List[str]] = None,
+                   qualities: Optional[List[int]] = None) -> pd.DataFrame:
+        if sequences is None and qualities is None:
+            sequences, qualities = EXAMPLE_READS, EXAMPLE_QUALITIES
+        if sequences is None or qualities is None or len(sequences) != len(qualities):
+            raise ValueError("Give one quality score for every read.")
 
-        Args:
-            input_file: Path to sequencing file (e.g. sample.fastq).
-            raw_sequences: Optional list of raw sequence reads for simulation.
-
-        Returns:
-            pd.DataFrame containing filtered sequences and associated quality scores.
-        """
-        print(f"[*] Preprocessing sequencing reads from: {input_file}...")
-
-        if raw_sequences is None:
-            sequences = ['ATCGGCTA', 'GCTATGCA', 'TGCAATCG', 'ATCG', 'GC']
-            qualities = [34, 28, 38, 18, 12]
-        else:
-            sequences = raw_sequences
-            qualities = [int(np.random.normal(30, 5)) for _ in sequences]
-
-        # Apply filtering thresholds
-        records = []
-        for seq, qual in zip(sequences, qualities):
-            if len(seq) >= self.min_length and qual >= self.min_quality_score:
-                records.append({'sequence': seq, 'quality_score': qual, 'length': len(seq)})
-
-        processed_data = pd.DataFrame(records)
-        print(f"[+] Retained {len(processed_data)} / {len(sequences)} reads passing QC (Q >= {self.min_quality_score}).")
-        return processed_data
+        records = [
+            {'sequence': seq, 'quality_score': qual, 'length': len(seq)}
+            for seq, qual in zip(sequences, qualities)
+            if len(seq) >= self.min_length and qual >= self.min_quality_score
+        ]
+        print(f"[+] Retained {len(records)} / {len(sequences)} reads (Q >= {self.min_quality_score}).")
+        return pd.DataFrame(records, columns=['sequence', 'quality_score', 'length'])
